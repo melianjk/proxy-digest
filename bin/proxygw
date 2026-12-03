@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""proxygw - gateway local que resuelve autenticacion DIGEST contra un proxy padre.
+
+Escucha en 127.0.0.1:3128 (configurable) y reenvia todo el trafico a
+PROXY_HOST:PROXY_PORT resolviendo el 407 con Proxy-Authorization: Digest.
+HTTPS pasa por CONNECT y se tuneliza sin descifrar: el TLS sigue siendo
+extremo a extremo.
+
+Config: ~/.config/proxygw/config  (o PROXYGW_CONFIG)
+  PROXY_HOST=proxy.empresa.com
+  PROXY_PORT=8080
+  PROXY_USER=usuario
+  PROXY_PASS=secreto
+  LISTEN=127.0.0.1:3128
+
+Solo usa la biblioteca estandar.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import os
+import re
+import secrets
+import signal
+import sys
+
+CONFIG_PATH = os.environ.get(
+    "PROXYGW_CONFIG", os.path.expanduser("~/.config/proxygw/config")
+)
+HEAD_TIMEOUT = 30
+MAX_HEAD = 64 * 1024
+
+log = logging.getLogger("proxygw")
+
+
+# ---------------------------------------------------------------------------
+# Configuracion
+# ---------------------------------------------------------------------------
+def load_config(path: str = CONFIG_PATH) -> dict[str, str]:
+    if not os.path.exists(path):
+        sys.exit(f"proxygw: falta el archivo de configuracion {path}")
+    cfg: dict[str, str] = {}
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            cfg[key.strip().upper()] = value.strip().strip('"').strip("'")
+    required = ("PROXY_HOST", "PROXY_PORT", "PROXY_USER", "PROXY_PASS")
+    missing = [k for k in required if not cfg.get(k)]
+    if missing:
+        sys.exit(f"proxygw: faltan {', '.join(missing)} en {path}")
+    if not cfg.get("LISTEN"):
+        cfg["LISTEN"] = "127.0.0.1:3128"
+    return cfg
+
+
+# ---------------------------------------------------------------------------
+# Digest (RFC 7616/2617)
+# ---------------------------------------------------------------------------
+_PARAM_RE = re.compile(r'(\w+)\s*=\s*(?:"([^"]*)"|([^,\s]+))')
+
+
+def parse_challenge(header: str) -> tuple[str, dict[str, str]]:
+    """'Digest realm="x", nonce="y", qop="auth"' -> ('digest', {...})"""
+    scheme, _, rest = header.strip().partition(" ")
+    params: dict[str, str] = {}
+    for match in _PARAM_RE.finditer(rest):
+        name = match.group(1).lower()
+        value = match.group(2) if match.group(2) is not None else match.group(3)
+        params[name] = value
+    return scheme.lower(), params
+
+
+_nc_counters: dict[str, int] = {}
+
+
+def _next_nc(nonce: str) -> str:
+    count = _nc_counters.get(nonce, 0) + 1
+    _nc_counters[nonce] = count
+    return f"{count:08x}"
+
+
+def _pick_algorithm(algorithm: str | None):
+    name = (algorithm or "MD5").strip().lower()
+    if "sha-256" in name:
+        return hashlib.sha256, "SHA-256", name.endswith("-sess")
+    return hashlib.md5, None, name.endswith("-sess")
+
+
+def build_digest(
+    method: str,
+    uri: str,
+    params: dict[str, str],
+    user: str,
+    password: str,
+    *,
+    cnonce: str | None = None,
+    nc: str | None = None,
+) -> str:
+    """Devuelve el valor de la cabecera Proxy-Authorization: Digest ..."""
+    realm = params.get("realm", "")
+    nonce = params.get("nonce", "")
+    cnonce = cnonce or secrets.token_hex(8)
+    nc = nc or _next_nc(nonce)
+
+    hashfn, algo_name, sess = _pick_algorithm(params.get("algorithm"))
+
+    def H(text: str) -> str:
+        return hashfn(text.encode("utf-8")).hexdigest()
+
+    ha1 = H(f"{user}:{realm}:{password}")
+    if sess:
+        ha1 = H(f"{ha1}:{nonce}:{cnonce}")
+    ha2 = H(f"{method}:{uri}")
+
+    qops = [q.strip().lower() for q in params.get("qop", "").split(",") if q.strip()]
+    if "auth" in qops:
+        response = H(f"{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}")
+    else:
+        response = H(f"{ha1}:{nonce}:{ha2}")
+
+    parts = [
+        f'username="{user}"',
+        f'realm="{realm}"',
+        f'nonce="{nonce}"',
+        f'uri="{uri}"',
+        f'response="{response}"',
+    ]
+    if algo_name:
+        parts.append(f"algorithm={algo_name}" + ("-sess" if sess else ""))
+    if "auth" in qops:
+        parts += ["qop=auth", f"nc={nc}", f'cnonce="{cnonce}"']
+    if params.get("opaque"):
+        parts.append(f'opaque="{params["opaque"]}"')
+
+    return "Digest " + ", ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Utilidades HTTP
+# ---------------------------------------------------------------------------
+async def read_head(reader: asyncio.StreamReader) -> tuple[bytes, int, dict[str, str]]:
+    raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), HEAD_TIMEOUT)
+    text = raw.decode("iso-8859-1")
+    lines = text.split("\r\n")
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if not line:
+            continue
+        name, _, value = line.partition(":")
+        headers[name.strip().lower()] = value.strip()
+    try:
+        code = int(lines[0].split()[1])
+    except (IndexError, ValueError):
+        code = 0
+    return raw, code, headers
+
+
+def rebuild_request(
+    start_line: str,
+    headers: dict[str, str],
+    body: bytes,
+    extra: dict[str, str] | None = None,
+) -> bytes:
+    drop = {"proxy-authorization", "proxy-connection", "connection", "keep-alive"}
+    lines = [start_line]
+    for name, value in headers.items():
+        if name in drop:
+            continue
+        lines.append(f"{name}: {value}")
+    lines.append("Connection: close")
+    for name, value in (extra or {}).items():
+        lines.append(f"{name}: {value}")
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1") + body
+
+
+async def upstream_connect(cfg: dict[str, str]):
+    return await asyncio.open_connection(
+        cfg["PROXY_HOST"], int(cfg["PROXY_PORT"]), limit=MAX_HEAD
+    )
+
+
+def digest_header_or_fail(header: str, method: str, uri: str, cfg: dict[str, str]) -> str:
+    scheme, params = parse_challenge(header)
+    if scheme != "digest":
+        raise RuntimeError(f"el proxy pide {scheme or 'un esquema desconocido'}, no digest")
+    return build_digest(method, uri, params, cfg["PROXY_USER"], cfg["PROXY_PASS"])
+
+
+# ---------------------------------------------------------------------------
+# CONNECT (HTTPS)
+# ---------------------------------------------------------------------------
+async def handle_connect(target: str, creader, cwriter, cfg: dict[str, str]) -> None:
+    auth: str | None = None
+    for attempt in (1, 2):
+        reader, writer = await upstream_connect(cfg)
+        lines = [f"CONNECT {target} HTTP/1.1", f"Host: {target}"]
+        if auth:
+            lines.append(f"Proxy-Authorization: {auth}")
+        writer.write(("\r\n".join(lines) + "\r\n\r\n").encode())
+        await writer.drain()
+
+        _, code, headers = await read_head(reader)
+        if code == 200:
+            cwriter.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            await cwriter.drain()
+            log.info("CONNECT %s 200", target)
+            await tunnel(creader, cwriter, reader, writer)
+            return
+
+        writer.close()
+        if code == 407 and attempt == 1:
+            try:
+                auth = digest_header_or_fail(
+                    headers.get("proxy-authenticate", ""), "CONNECT", target, cfg
+                )
+            except RuntimeError as exc:
+                log.warning("CONNECT %s: %s", target, exc)
+                await send_error(cwriter, 502, str(exc))
+                return
+            log.info("CONNECT %s 407 -> reintento con digest", target)
+            continue
+
+        log.warning("CONNECT %s fallo con %s", target, code or "respuesta invalida")
+        await send_error(cwriter, 502, f"el proxy respondio {code}")
+        return
+
+
+async def tunnel(creader, cwriter, reader, writer) -> None:
+    async def pipe(src, dst):
+        try:
+            while True:
+                chunk = await src.read(65536)
+                if not chunk:
+                    break
+                dst.write(chunk)
+                await dst.drain()
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            try:
+                dst.close()
+            except Exception:
+                pass
+
+    await asyncio.gather(pipe(creader, writer), pipe(reader, cwriter), return_exceptions=True)
+
+
+# ---------------------------------------------------------------------------
+# HTTP plano (peticiones con URI absoluta)
+# ---------------------------------------------------------------------------
+async def handle_http(start_line: str, headers: dict[str, str], body: bytes, cwriter, cfg) -> None:
+    auth: str | None = None
+    parts = start_line.split(" ")
+    method, uri = parts[0], parts[1]
+
+    for attempt in (1, 2):
+        reader, writer = await upstream_connect(cfg)
+        extra = {"Proxy-Authorization": auth} if auth else {}
+        writer.write(rebuild_request(start_line, headers, body, extra))
+        await writer.drain()
+
+        head, code, rheaders = await read_head(reader)
+        if code == 407 and attempt == 1:
+            writer.close()
+            try:
+                auth = digest_header_or_fail(
+                    rheaders.get("proxy-authenticate", ""), method, uri, cfg
+                )
+            except RuntimeError as exc:
+                log.warning("%s %s: %s", method, uri, exc)
+                await send_error(cwriter, 502, str(exc))
+                return
+            log.info("%s %s 407 -> reintento con digest", method, uri)
+            continue
+
+        log.info("%s %s %s", method, uri, code or "-")
+        cwriter.write(head)
+        await cwriter.drain()
+        while True:
+            chunk = await reader.read(65536)
+            if not chunk:
+                break
+            cwriter.write(chunk)
+            await cwriter.drain()
+        writer.close()
+        return
+
+
+async def send_error(cwriter, code: int, message: str) -> None:
+    reason = {502: "Bad Gateway"}.get(code, "Error")
+    body = (message + "\n").encode()
+    cwriter.write(
+        (
+            f"HTTP/1.1 {code} {reason}\r\n"
+            f"Content-Type: text/plain; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode()
+        + body
+    )
+    await cwriter.drain()
+
+
+# ---------------------------------------------------------------------------
+# Servidor
+# ---------------------------------------------------------------------------
+async def handle_client(creader, cwriter, cfg: dict[str, str]) -> None:
+    try:
+        head, _, headers = await read_head(creader)
+        start_line = head.decode("iso-8859-1").split("\r\n", 1)[0]
+        parts = start_line.split(" ")
+        if len(parts) < 2:
+            await send_error(cwriter, 502, "peticion invalida")
+            return
+        method, target = parts[0], parts[1]
+
+        if method.upper() == "CONNECT":
+            await handle_connect(target, creader, cwriter, cfg)
+            return
+
+        body = b""
+        if "content-length" in headers:
+            length = int(headers["content-length"])
+            if length:
+                body = await asyncio.wait_for(creader.readexactly(length), HEAD_TIMEOUT)
+        await handle_http(start_line, headers, body, cwriter, cfg)
+    except asyncio.IncompleteReadError:
+        pass  # conexion abierta y cerrada sin peticion (sondeos de puerto)
+    except asyncio.TimeoutError:
+        log.warning("timeout esperando datos del cliente")
+    except Exception as exc:  # noqa: BLE001 - el gateway no debe caerse por una peticion
+        log.warning("error atendiendo peticion: %s", exc)
+        try:
+            await send_error(cwriter, 502, str(exc))
+        except Exception:
+            pass
+    finally:
+        try:
+            cwriter.close()
+        except Exception:
+            pass
+
+
+async def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+    )
+    cfg = load_config()
+    host, _, port = cfg["LISTEN"].partition(":")
+    port = int(port or 3128)
+    clients: set[asyncio.Task] = set()
+
+    async def serve_client(reader, writer) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            clients.add(task)
+        try:
+            await handle_client(reader, writer, cfg)
+        finally:
+            if task is not None:
+                clients.discard(task)
+
+    server = await asyncio.start_server(
+        serve_client, host, port, limit=MAX_HEAD
+    )
+    log.info(
+        "proxygw escuchando en %s:%s -> %s:%s (usuario %s)",
+        host,
+        port,
+        cfg["PROXY_HOST"],
+        cfg["PROXY_PORT"],
+        cfg["PROXY_USER"],
+    )
+    stop = asyncio.get_running_loop().create_future()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        asyncio.get_running_loop().add_signal_handler(sig, stop.set_result, None)
+    await stop
+    # En Python 3.12, wait_closed() espera a que terminen TODAS las conexiones
+    # abiertas: con un tunel vivo, systemd acabaria matando el proceso y la
+    # unidad quedaria en estado failed. Cerramos y cancelamos nosotros.
+    log.info("deteniendo el gateway")
+    server.close()
+    pending = [t for t in clients if not t.done()]
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    try:
+        await asyncio.wait_for(server.wait_closed(), 5)
+    except asyncio.TimeoutError:
+        log.warning("quedaban conexiones abiertas; saliendo de todos modos")
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass

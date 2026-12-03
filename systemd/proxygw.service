@@ -1,0 +1,14 @@
+[Unit]
+Description=Gateway local con autenticacion DIGEST (127.0.0.1:3128)
+Documentation=https://github.com/melianjk/proxy-digest/blob/main/docs/opciones-proxy-digest.md
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/proxygw
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

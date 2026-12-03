@@ -1,0 +1,15 @@
+# Credenciales y estado local del gateway: nunca versionar
+config
+env
+pid
+*.log
+
+# Copias y temporales
+*.bak
+*.bak-*
+*~
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc

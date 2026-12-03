@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# proxy-off: desactiva el proxy en el sistema (GNOME y terminales nuevas).
+# Por defecto DEJA el gateway local en marcha, inactivo, para que apt siga
+# funcionando: apt solo sabe Basic y el proxy externo exige Digest.
+# Uso:
+#   proxy-off           desactiva el proxy del sistema; el gateway sigue
+#   proxy-off --todo    ademas para el gateway (apt ya no podra actualizar)
+# Si lo ejecutas con "source", ademas limpia las variables en esa terminal.
+
+set -uo pipefail
+
+CFG_DIR="$HOME/.config/proxygw"
+CFG="$CFG_DIR/config"
+ENVF="$CFG_DIR/env"
+SERVICE="proxygw.service"
+
+TODO=0
+for arg in "$@"; do
+    case "$arg" in
+        --todo|--gateway) TODO=1 ;;
+        -h|--help)
+            echo "Uso: proxy-off [--todo]"
+            echo "  Sin opciones: desactiva GNOME y el entorno; el gateway sigue"
+            echo "                para que apt pueda actualizar."
+            echo "  --todo:       para tambien el gateway (apt ya no podra"
+            echo "                actualizar en esta red)."
+            exit 0
+            ;;
+        *)
+            echo "Opcion desconocida: $arg" >&2
+            echo "Uso: proxy-off [--todo]" >&2
+            exit 2
+            ;;
+    esac
+done
+
+say() { printf '%s\n' "$*"; }
+
+say "Desactivando el proxy del sistema..."
+
+# Sin proxy en el escritorio.
+if command -v gsettings >/dev/null 2>&1; then
+    gsettings set org.gnome.system.proxy mode 'none' 2>/dev/null &&
+        say "Proxy del escritorio (GNOME) desactivado."
+fi
+
+# Las terminales nuevas dejan de tomarlo.
+rm -f "$ENVF"
+
+# Puerto configurado (para mensajes y comprobacion).
+LOCAL_PORT=3128
+if [ -f "$CFG" ]; then
+    . "$CFG"
+    LOCAL_PORT="${LISTEN##*:}"
+fi
+
+if [ "$TODO" -eq 1 ]; then
+    say "Parando el gateway..."
+    systemctl --user stop "$SERVICE" 2>/dev/null &&
+        say "Servicio $SERVICE detenido." ||
+        say "El servicio no estaba activo."
+    # Si un stop anterior agoto el tiempo y quedo en failed, limpiarlo.
+    systemctl --user reset-failed "$SERVICE" 2>/dev/null || true
+
+    # Por si arranco en modo segundo plano (sin systemd).
+    if [ -f "$CFG_DIR/pid" ]; then
+        pid=$(cat "$CFG_DIR/pid")
+        if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null && say "Proceso $pid terminado."
+        fi
+        rm -f "$CFG_DIR/pid"
+    fi
+
+    for _ in $(seq 1 20); do
+        ss -ltn 2>/dev/null | grep -q "127.0.0.1:$LOCAL_PORT\b" || break
+        sleep 0.25
+    done
+    if ss -ltn 2>/dev/null | grep -q "127.0.0.1:$LOCAL_PORT\b"; then
+        say "AVISO: el puerto $LOCAL_PORT sigue ocupado."
+    else
+        say "Puerto $LOCAL_PORT libre."
+    fi
+fi
+
+say ""
+say "PROXY DEL SISTEMA DESACTIVADO."
+say "  Terminales nuevas: sin proxy."
+say "  Esta terminal:  unset http_proxy https_proxy ftp_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY"
+say "                  (o ejecuta  source ~/.local/bin/proxy-off )"
+
+if [ "$TODO" -eq 0 ]; then
+    say ""
+    if ss -ltn 2>/dev/null | grep -q "127.0.0.1:$LOCAL_PORT\b"; then
+        say "El gateway SIGUE ACTIVO en 127.0.0.1:$LOCAL_PORT, sin uso salvo que"
+        say "algo lo llame. apt lo necesita para actualizar en esta red."
+        say "Para pararlo tambien:  proxy-off --todo"
+    else
+        say "El gateway no estaba en marcha."
+    fi
+fi
+
+if [ "$TODO" -eq 1 ]; then
+    say ""
+    say "Gateway parado: apt no podra actualizar en esta red hasta  proxy-on."
+fi
+
+if [ "${BASH_SOURCE[0]}" != "${0}" ]; then
+    unset http_proxy https_proxy ftp_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY
+    say "(Variables borradas en esta terminal.)"
+fi

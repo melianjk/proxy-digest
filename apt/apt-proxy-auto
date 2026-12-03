@@ -1,0 +1,38 @@
+#!/bin/sh
+# apt-proxy-auto - le dice a apt si hay que usar el gateway local.
+#
+# apt lo llama una vez por URI (Acquire::{http,https}::Proxy-Auto-Detect).
+#
+# IMPORTANTE: apt ejecuta esto con privilegios reducidos (usuario _apt) cuando
+# corre como root, asi que este archivo debe vivir en una ruta que _apt pueda
+# atravesar, como /usr/local/bin. No leer nada de /home: _apt no llega ahi.
+#
+#   puerto abierto  -> imprime http://<host:puerto>  y apt pasa por el proxy
+#   puerto cerrado  -> no imprime nada               y apt va directo
+#
+# Sale siempre con 0 para no romper apt si algo falla.
+
+LISTEN=127.0.0.1:3128
+HOST=${LISTEN%:*}
+PORT=${LISTEN##*:}
+
+if timeout 2 bash -c "exec 3<>/dev/tcp/$HOST/$PORT" 2>/dev/null; then
+    decision=proxy
+    printf 'http://%s:%s\n' "$HOST" "$PORT"
+else
+    decision=direct
+fi
+
+# Rastro para diagnostico: quien lo ejecuto y que decidio. Se corta a 200
+# lineas para que no crezca sin fin; si no se puede escribir, se ignora.
+LOG=/tmp/apt-proxy-auto.log
+lines=0
+[ -r "$LOG" ] && lines=$(wc -l < "$LOG" 2>/dev/null)
+[ -n "$lines" ] || lines=0
+if [ "$lines" -lt 200 ]; then
+    { printf '%s uid=%s orig=%s -> %s\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "$(id -u)" "${1##*/}" "$decision" \
+        >> "$LOG"; } 2>/dev/null
+fi
+
+exit 0

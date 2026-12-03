@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# proxy-on: arranca el gateway digest y activa el proxy en el sistema.
+# Uso:   proxy-on            (pide credenciales la primera vez)
+#        proxy-on --no-hook  (no toca ~/.bashrc)
+# Si lo ejecutas con "source", ademas exporta las variables en esa terminal.
+
+set -uo pipefail
+
+CFG_DIR="$HOME/.config/proxygw"
+CFG="$CFG_DIR/config"
+ENVF="$CFG_DIR/env"
+BIN="$HOME/.local/bin/proxygw"
+SERVICE="proxygw.service"
+HOOK_MARK="# >>> proxygw: variables del proxy local >>>"
+
+say() { printf '%s\n' "$*"; }
+
+# ---------------------------------------------------------------- configuracion
+ensure_config() {
+    mkdir -p "$CFG_DIR"
+    chmod 700 "$CFG_DIR"
+
+    local have=1
+    if [ -f "$CFG" ] && ! grep -q 'CAMBIAME' "$CFG"; then
+        # shellcheck disable=SC1090
+        . "$CFG" 2>/dev/null || true
+        [ -n "${PROXY_HOST:-}" ] && [ -n "${PROXY_PORT:-}" ] &&
+            [ -n "${PROXY_USER:-}" ] && [ -n "${PROXY_PASS:-}" ] && have=0
+    fi
+
+    if [ "$have" -ne 0 ]; then
+        say "Primera vez: necesito los datos del proxy externo."
+        read -r -p "  host (ej. proxy.empresa.com): " _host
+        read -r -p "  puerto [8080]: " _port
+        _port="${_port:-8080}"
+        read -r -p "  usuario: " _user
+        read -r -s -p "  contrasena: " _pass
+        say ""
+        read -r -p "  puerto local del gateway [3128]: " _listen
+        _listen="${_listen:-3128}"
+        read -r -p "  excluir del proxy (no_proxy) [localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16]: " _noproxy
+        _noproxy="${_noproxy:-localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+
+        case "$_port$_listen" in
+            *[!0-9]*) say "ERROR: los puertos deben ser numericos."; exit 1 ;;
+        esac
+
+        umask 077
+        cat > "$CFG" <<EOF
+# proxygw - datos del proxy externo (NO compartir este archivo)
+PROXY_HOST=$_host
+PROXY_PORT=$_port
+PROXY_USER=$_user
+PROXY_PASS=$_pass
+LISTEN=127.0.0.1:$_listen
+NO_PROXY=$_noproxy
+EOF
+        chmod 600 "$CFG"
+        say "Configuracion guardada en $CFG (permisos 600)."
+    fi
+
+    . "$CFG"
+    LOCAL_PORT="${LISTEN##*:}"
+    NO_PROXY="${NO_PROXY:-localhost,127.0.0.1,::1}"
+}
+
+check_upstream() {
+    say "Comprobando el proxy externo (esquema de autenticacion)..."
+    local scheme
+    scheme=$(curl -sI -m 10 -x "http://$PROXY_HOST:$PROXY_PORT" https://example.com 2>/dev/null |
+        grep -i '^proxy-authenticate:' | head -n 1 |
+        sed 's/^[^:]*:[[:space:]]*//' | cut -d' ' -f1)
+    case "$scheme" in
+        Digest*|digest*) say "  OK: el proxy pide Digest." ;;
+        "") say "  Aviso: no respondio 407 (sin auth, o no se pudo conectar). Se probara igual." ;;
+        *) say "  AVISO: el proxy pide '$scheme', no Digest. El gateway no podra autenticarse." ;;
+    esac
+}
+
+# ----------------------------------------------------------------- gateway
+start_gateway() {
+    if systemctl --user daemon-reload 2>/dev/null &&
+        systemctl --user restart "$SERVICE" 2>/dev/null; then
+        say "Servicio $SERVICE arrancado o reiniciado (systemd de usuario)."
+        return 0
+    fi
+    say "systemd de usuario no disponible; arrancando en segundo plano."
+    if [ -f "$CFG_DIR/pid" ] && kill -0 "$(cat "$CFG_DIR/pid")" 2>/dev/null; then
+        kill "$(cat "$CFG_DIR/pid")" 2>/dev/null
+        rm -f "$CFG_DIR/pid"
+        for _ in $(seq 1 20); do
+            ss -ltn 2>/dev/null | grep -q "127.0.0.1:$LOCAL_PORT\b" || break
+            sleep 0.25
+        done
+    fi
+    nohup "$BIN" >>"$CFG_DIR/proxygw.log" 2>&1 &
+    echo $! >"$CFG_DIR/pid"
+    say "Gateway en segundo plano, pid $! (log en $CFG_DIR/proxygw.log)."
+}
+
+wait_port() {
+    local i
+    for i in $(seq 1 40); do
+        if ss -ltn 2>/dev/null | grep -q "127.0.0.1:$LOCAL_PORT\b"; then
+            return 0
+        fi
+        sleep 0.25
+    done
+    return 1
+}
+
+# ----------------------------------------------------------------- entorno
+write_env() {
+    cat > "$ENVF" <<EOF
+export http_proxy="http://127.0.0.1:$LOCAL_PORT"
+export https_proxy="\$http_proxy"
+export ftp_proxy="\$http_proxy"
+export HTTP_PROXY="\$http_proxy"
+export HTTPS_PROXY="\$http_proxy"
+export no_proxy="$NO_PROXY"
+export NO_PROXY="$NO_PROXY"
+EOF
+    chmod 644 "$ENVF"
+}
+
+apply_gnome() {
+    command -v gsettings >/dev/null 2>&1 || return 0
+    local schema=org.gnome.system.proxy
+    gsettings set "$schema" mode 'manual' 2>/dev/null || return 0
+    gsettings set "$schema.http" host '127.0.0.1'
+    gsettings set "$schema.http" port "$LOCAL_PORT"
+    gsettings set "$schema.https" host '127.0.0.1'
+    gsettings set "$schema.https" port "$LOCAL_PORT"
+    local list
+    list=$(printf "'%s', " $NO_PROXY | sed 's/, $//')
+    gsettings set "$schema" ignore-hosts "[$list]"
+    say "Proxy del escritorio (GNOME) apuntando a 127.0.0.1:$LOCAL_PORT."
+}
+
+install_hook() {
+    local rc="$HOME/.bashrc"
+    [ -f "$rc" ] || touch "$rc"
+    if grep -qF "$HOOK_MARK" "$rc"; then
+        return 0
+    fi
+    cat >> "$rc" <<EOF
+
+$HOOK_MARK
+[ -f "$ENVF" ] && . "$ENVF"
+# <<< proxygw <<<
+EOF
+    say "Hook anadido a ~/.bashrc (las terminales nuevas toman el proxy solas)."
+}
+
+# ------------------------------------------------------------------- main
+ensure_config
+check_upstream
+start_gateway
+
+if wait_port; then
+    say "Gateway escuchando en 127.0.0.1:$LOCAL_PORT."
+else
+    say "ERROR: el gateway no abrio el puerto $LOCAL_PORT."
+    say "--- ultimas lineas del servicio ---"
+    journalctl --user -u "$SERVICE" -n 15 --no-pager 2>/dev/null ||
+        tail -n 15 "$CFG_DIR/proxygw.log" 2>/dev/null
+    # no dejar el servicio en bucle de reinicio
+    systemctl --user stop "$SERVICE" 2>/dev/null
+    if [ -f "$CFG_DIR/pid" ]; then
+        kill "$(cat "$CFG_DIR/pid")" 2>/dev/null
+        rm -f "$CFG_DIR/pid"
+    fi
+    exit 1
+fi
+
+write_env
+apply_gnome
+[ "${1:-}" = "--no-hook" ] || install_hook
+
+say ""
+say "Prueba de extremo a extremo:"
+code=$(curl -s -o /dev/null -w '%{http_code}' -m 20 -x "http://127.0.0.1:$LOCAL_PORT" https://example.com 2>/dev/null)
+[ -n "$code" ] || code=000
+say "  https://example.com via gateway -> HTTP $code"
+case "$code" in
+    2*|3*) say "  OK: el gateway autentica con Digest y sale a Internet." ;;
+    407) say "  AVISO: el proxy rechaza las credenciales (407). Revisa usuario/contrasena." ;;
+    000) say "  AVISO: no hubo conexion. Revisa la red: journalctl --user -u $SERVICE -n 30" ;;
+    *) say "  AVISO: codigo inesperado. Revisa: journalctl --user -u $SERVICE -n 30" ;;
+esac
+
+say ""
+say "PROXY ACTIVADO."
+say "  Terminales nuevas: ya lo tienen."
+say "  Esta terminal: ejecuta  source ~/.config/proxygw/env"
+say "  Para desactivar: proxy-off (el gateway sigue vivo para apt)"
+say "  Para pararlo todo: proxy-off --todo"
+
+if [ "${BASH_SOURCE[0]}" != "${0}" ]; then
+    . "$ENVF"
+    say "(Variables exportadas en esta terminal.)"
+fi
