@@ -125,6 +125,10 @@ Existen porque apt ejecuta la deteccion como usuario `_apt`, que no puede
 atravesar `/home/usuario` ni `~/.local`. El resto vive en `~/.local/bin`,
 `~/.config/systemd/user` y `~/.config/proxygw`.
 
+Tambien crea lanzadores de usuario para los navegadores Chromium instalados
+en `~/.local/share/applications` (sin sudo), para que respeten el proxy del
+sistema en escritorios no GNOME.
+
 ## Notas
 
 - El instalador **no arranca** el gateway: despues hay que ejecutar

@@ -9,6 +9,9 @@
 #
 # "instalar" copia los archivos de esta carpeta a ~/.local/bin y
 # ~/.config/systemd/user, y con sudo a /usr/local/bin y /etc/apt/apt.conf.d.
+# Tambien crea lanzadores de usuario para los navegadores Chromium que
+# encuentre instalados, para que respeten el proxy del sistema tambien en
+# escritorios que no son GNOME (por ejemplo XFCE).
 # No arranca el gateway: despues hay que ejecutar "proxy-on", que pide las
 # credenciales la primera vez.
 #
@@ -58,6 +61,11 @@ GUI_PY="$HOME/.local/bin/proxygw_gui.py"
 DESKTOP_FILE="$HOME/.local/share/applications/proxygw-gui.desktop"
 ICON_FILE="$HOME/.local/share/icons/hicolor/scalable/apps/proxygw.svg"
 GUI_VENV="$HOME/.local/share/proxygw/venv"
+APPS_SISTEMA=/usr/share/applications
+APPS_SNAP=/var/lib/snapd/desktop/applications
+APPS_USUARIO="$HOME/.local/share/applications"
+NAVEGADORES="google-chrome.desktop com.google.Chrome.desktop chromium.desktop brave-browser.desktop microsoft-edge.desktop vivaldi-stable.desktop"
+MARCA_NAVEGADOR="X-Proxygw-Override=true"
 
 paso() { printf '\n== %s ==\n' "$*"; }
 dato() { printf '  %s\n' "$*"; }
@@ -131,7 +139,7 @@ pyqt_disponible() {
 }
 
 instalar_gui() {
-    paso "2/4 Interfaz grafica"
+    paso "2/5 Interfaz grafica"
     if [ "$HAY_GUI" -eq 0 ]; then
         dato "omitida: faltan archivos de la GUI en el kit"
         return 0
@@ -147,7 +155,7 @@ instalar_gui() {
     dato "lanzador: proxygw-gui (y entrada en el menu de aplicaciones)"
 
     if [ "$CON_VENV" -eq 1 ]; then
-        paso "2/4b Entorno virtual con PyQt6"
+        paso "2/5b Entorno virtual con PyQt6"
         if [ "$SIMULAR" -eq 1 ]; then
             printf '  [simulado] python3 -m venv %s\n' "$GUI_VENV"
             printf '  [simulado] %s/bin/python -m pip install PyQt6\n' "$GUI_VENV"
@@ -171,6 +179,103 @@ instalar_gui() {
             dato "o bien:       ./proxygw-setup.sh instalar --con-venv"
         fi
     fi
+}
+
+origen_desktop() {
+    local id=$1 d
+    for d in "$APPS_SISTEMA" "$APPS_SNAP"; do
+        if [ -f "$d/$id" ]; then
+            printf '%s\n' "$d/$id"
+            return 0
+        fi
+    done
+    return 1
+}
+
+instalar_navegadores() {
+    paso "3/5 Lanzadores de navegadores (Chrome/Chromium)"
+    local id origen destino copiados=0 omitidos=0 vistos=0
+    run install -d "$APPS_USUARIO"
+    for id in $NAVEGADORES; do
+        origen=$(origen_desktop "$id") || continue
+        vistos=$((vistos + 1))
+        destino="$APPS_USUARIO/$id"
+        if [ -e "$destino" ] && ! grep -qF "$MARCA_NAVEGADOR" "$destino" 2>/dev/null; then
+            aviso "$id ya existe y no es de proxygw; se deja como esta"
+            omitidos=$((omitidos + 1))
+            continue
+        fi
+        if [ "$SIMULAR" -eq 1 ]; then
+            printf '  [simulado] %s -> %s con XDG_CURRENT_DESKTOP=GNOME\n' \
+                "$origen" "$destino"
+            copiados=$((copiados + 1))
+            continue
+        fi
+        if ! cp "$origen" "$destino"; then
+            aviso "no se pudo copiar $origen"
+            omitidos=$((omitidos + 1))
+            continue
+        fi
+        sed -i 's|^Exec=|Exec=env XDG_CURRENT_DESKTOP=GNOME |' "$destino"
+        sed -i "/^\[Desktop Entry\]/a $MARCA_NAVEGADOR" "$destino"
+        if command -v desktop-file-validate >/dev/null 2>&1 &&
+            ! desktop-file-validate "$destino" >/dev/null 2>&1; then
+            aviso "$id no pasa desktop-file-validate; se descarta"
+            rm -f "$destino"
+            omitidos=$((omitidos + 1))
+            continue
+        fi
+        dato "override: $destino"
+        copiados=$((copiados + 1))
+    done
+    if [ "$vistos" -eq 0 ]; then
+        dato "no hay navegadores Chromium instalados; nada que hacer"
+    else
+        dato "navegadores con override: $copiados (omitidos: $omitidos)"
+    fi
+    # Quitar overrides nuestros cuyo navegador ya no esta instalado.
+    for id in $NAVEGADORES; do
+        destino="$APPS_USUARIO/$id"
+        [ -e "$destino" ] || continue
+        origen_desktop "$id" >/dev/null 2>&1 && continue
+        if grep -qF "$MARCA_NAVEGADOR" "$destino" 2>/dev/null; then
+            run rm -f "$destino"
+            dato "quitado (navegador ya no instalado): $destino"
+        fi
+    done
+}
+
+borrar_overrides_navegadores() {
+    paso "5/8 Lanzadores de navegadores"
+    local id destino borrados=0
+    for id in $NAVEGADORES; do
+        destino="$APPS_USUARIO/$id"
+        [ -e "$destino" ] || continue
+        if grep -qF "$MARCA_NAVEGADOR" "$destino" 2>/dev/null; then
+            run rm -f "$destino"
+            dato "quitado: $destino"
+            borrados=$((borrados + 1))
+        else
+            dato "se conserva (no es de proxygw): $destino"
+        fi
+    done
+    [ "$borrados" -ne 0 ] || dato "no habia overrides de navegadores"
+}
+
+estado_navegadores() {
+    paso "Navegadores (Chromium)"
+    local id destino hay=0
+    for id in $NAVEGADORES; do
+        origen_desktop "$id" >/dev/null 2>&1 || continue
+        hay=1
+        destino="$APPS_USUARIO/$id"
+        if [ -e "$destino" ] && grep -qF "$MARCA_NAVEGADOR" "$destino" 2>/dev/null; then
+            dato "si  $id (override proxygw)"
+        else
+            dato "no  $id (override ausente; ejecuta instalar)"
+        fi
+    done
+    [ "$hay" -eq 1 ] || dato "no hay navegadores Chromium instalados"
 }
 
 estado() {
@@ -232,6 +337,8 @@ estado() {
         dato "PyQt6: no instalado (la GUI no arrancara; usa proxy-on)"
     fi
 
+    estado_navegadores
+
     if [ -r "$LOG" ]; then
         paso "Ultimas decisiones de apt"
         tail -3 "$LOG" 2>/dev/null | sed 's/^/  /'
@@ -253,7 +360,7 @@ instalar() {
     fi
     dato "python3: $(command -v python3)"
 
-    paso "1/4 Scripts del usuario"
+    paso "1/5 Scripts del usuario"
     run install -d "$HOME/.local/bin" "$HOME/.config/systemd/user"
     run install -m 755 "$DIR/bin/proxygw"  "$HOME/.local/bin/proxygw"
     run install -m 755 "$DIR/bin/proxy-on" "$HOME/.local/bin/proxy-on"
@@ -263,8 +370,9 @@ instalar() {
     run systemctl --user daemon-reload
 
     instalar_gui
+    instalar_navegadores
 
-    paso "3/4 Integracion con apt (pide sudo)"
+    paso "4/5 Integracion con apt (pide sudo)"
     if [ "$SIN_APT" -eq 1 ]; then
         dato "omitida por --sin-apt"
     else
@@ -275,12 +383,12 @@ instalar() {
         fi
     fi
 
-    paso "4/4 Comprobacion"
+    paso "5/5 Comprobacion"
     if [ "$SIMULAR" -eq 1 ]; then
         dato "simulacion terminada; no se comprueba nada"
         return 0
     fi
-    local problemas=0
+    local problemas=0 id destino
     for f in "$HOME/.local/bin/proxygw" "$HOME/.local/bin/proxy-on" \
              "$HOME/.local/bin/proxy-off" \
              "$HOME/.config/systemd/user/proxygw.service"; do
@@ -300,6 +408,15 @@ instalar() {
             aviso "la GUI no arrancara: falta PyQt6"
         fi
     fi
+    for id in $NAVEGADORES; do
+        origen_desktop "$id" >/dev/null 2>&1 || continue
+        destino="$APPS_USUARIO/$id"
+        if [ -e "$destino" ] && grep -qF "$MARCA_NAVEGADOR" "$destino" 2>/dev/null; then
+            dato "ok  $destino"
+        else
+            aviso "no quedo el override de $id"; problemas=1
+        fi
+    done
     if [ "$SIN_APT" -eq 0 ]; then
         if [ -e "$APT_SCRIPT" ] && [ -e "$APT_CONF" ]; then
             dato "ok  $APT_SCRIPT"
@@ -333,14 +450,15 @@ instalar() {
 desinstalar() {
     paso "Aviso"
     dato "Se quitaran: scripts, unidad systemd, hook de ~/.bashrc, entorno,"
-    dato "integracion con apt y el log de diagnostico."
+    dato "lanzadores de navegadores, integracion con apt y el log de"
+    dato "diagnostico."
     dato "La contrasena se conserva salvo que uses --borrar-credenciales."
     if [ "$SIMULAR" -eq 0 ] && ! confirmar "Continuar"; then
         dato "Cancelado."
         return 1
     fi
 
-    paso "1/7 Parar el gateway"
+    paso "1/8 Parar el gateway"
     if command -v proxy-off >/dev/null 2>&1; then
         run proxy-off --todo
     else
@@ -351,7 +469,7 @@ desinstalar() {
         fi
     fi
 
-    paso "2/7 Hook de ~/.bashrc"
+    paso "2/8 Hook de ~/.bashrc"
     if grep -qF '# >>> proxygw: variables del proxy local >>>' "$HOME/.bashrc" 2>/dev/null; then
         if [ "$SIMULAR" -eq 1 ]; then
             printf '  [simulado] quitar el bloque proxygw de ~/.bashrc\n'
@@ -364,20 +482,22 @@ desinstalar() {
         dato "no habia hook"
     fi
 
-    paso "3/7 Unidad systemd"
+    paso "3/8 Unidad systemd"
     run systemctl --user stop proxygw.service 2>/dev/null
     run systemctl --user disable proxygw.service 2>/dev/null
     run rm -f "$HOME/.config/systemd/user/proxygw.service"
     run systemctl --user daemon-reload
 
-    paso "4/7 Ejecutables y GUI"
+    paso "4/8 Ejecutables y GUI"
     run rm -f "$HOME/.local/bin/proxygw" \
              "$HOME/.local/bin/proxy-on" \
              "$HOME/.local/bin/proxy-off" \
              "$GUI_APP" "$GUI_PY" \
              "$DESKTOP_FILE" "$ICON_FILE"
 
-    paso "5/7 Datos"
+    borrar_overrides_navegadores
+
+    paso "6/8 Datos"
     run rm -f "$CFG_DIR/env" "$CFG_DIR/pid" "$CFG_DIR/proxygw.log"
     if [ -d "$GUI_VENV" ]; then
         run rm -rf "$GUI_VENV"
@@ -398,7 +518,7 @@ desinstalar() {
         printf '  [simulado] rmdir %s (si queda vacia)\n' "$CFG_DIR"
     fi
 
-    paso "6/7 Integracion con apt (pide sudo)"
+    paso "7/8 Integracion con apt (pide sudo)"
     if [ "$SIN_APT" -eq 1 ]; then
         dato "omitida por --sin-apt"
     elif [ -e "$APT_SCRIPT" ] || [ -e "$APT_CONF" ] || [ -e "$LOG" ]; then
@@ -408,17 +528,23 @@ desinstalar() {
         dato "no estaba instalada"
     fi
 
-    paso "7/7 Comprobacion"
+    paso "8/8 Comprobacion"
     if [ "$SIMULAR" -eq 1 ]; then
         dato "simulacion terminada; no se comprueba nada"
         return 0
     fi
-    local problemas=0 f
+    local problemas=0 f id
     for f in "$HOME/.local/bin/proxygw" "$HOME/.local/bin/proxy-on" \
              "$HOME/.local/bin/proxy-off" \
              "$HOME/.config/systemd/user/proxygw.service" \
              "$GUI_APP" "$GUI_PY" "$DESKTOP_FILE" "$ICON_FILE"; do
         if [ -e "$f" ]; then aviso "sigue existiendo $f"; problemas=1; fi
+    done
+    for id in $NAVEGADORES; do
+        f="$APPS_USUARIO/$id"
+        if [ -e "$f" ] && grep -qF "$MARCA_NAVEGADOR" "$f" 2>/dev/null; then
+            aviso "sigue el override de navegador $f"; problemas=1
+        fi
     done
     if [ -e "$APT_SCRIPT" ] || [ -e "$APT_CONF" ]; then
         aviso "sigue la integracion con apt"; problemas=1

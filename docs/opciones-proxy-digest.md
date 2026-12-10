@@ -98,6 +98,14 @@ Cada aplicacion negocia su propio `407` -> respuesta Digest -> conexion.
            --proxy-server="http://PROXY:PUERTO" y pedira credenciales.
   ```
 
+  En escritorios que no son GNOME (XFCE, por ejemplo), Chrome/Chromium no
+  leen `org.gnome.system.proxy` y salen directo. El instalador crea
+  lanzadores de usuario en `~/.local/share/applications` que arrancan el
+  navegador con `XDG_CURRENT_DESKTOP=GNOME`, para que usen el mismo
+  interruptor que Firefox: `proxy-on` los activa y `proxy-off` los
+  desactiva. Solo se generan para navegadores Chromium ya instalados; si
+  instalas uno despues, vuelve a ejecutar `./proxygw-setup.sh instalar`.
+
 ### 2.3 Donde no funciona o da problemas
 
 - **apt / apt-get**: solo manda Basic desde `Acquire::http::Proxy`. Con Digest
