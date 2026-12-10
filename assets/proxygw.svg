@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>proxygw</title>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#1c2b4a"/>
+  <!-- Arco de ida -->
+  <path d="M18 26h24a8 8 0 0 1 0 16H30"
+        fill="none" stroke="#4da3ff" stroke-width="5"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M22 19l-7 7 7 7" fill="none" stroke="#4da3ff" stroke-width="5"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Arco de vuelta -->
+  <path d="M46 38H22a8 8 0 0 1 0-16h12"
+        fill="none" stroke="#8fd0ff" stroke-width="5" opacity="0.45"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M42 45l7-7-7-7" fill="none" stroke="#8fd0ff" stroke-width="5"
+        opacity="0.45" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Cerradura (autenticacion) -->
+  <circle cx="32" cy="34" r="5.5" fill="#ffb454"/>
+  <rect x="29.5" y="37" width="5" height="7" rx="1.6" fill="#ffb454"/>
+</svg>

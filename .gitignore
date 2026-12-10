@@ -3,6 +3,7 @@ config
 env
 pid
 *.log
+.freebuff
 
 # Copias y temporales
 *.bak
@@ -13,3 +14,7 @@ pid
 # Python
 __pycache__/
 *.pyc
+
+# Entorno virtual de desarrollo
+.venv/
+.atl

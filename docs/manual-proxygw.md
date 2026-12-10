@@ -83,6 +83,20 @@ dos archivos de apt que necesitan `sudo` una sola vez.
 | `~/.config/proxygw/proxygw.log` | 644 | - | Solo en modo sin systemd: log del gateway |
 | `~/.bashrc` | - | - | Bloque entre los marcadores `# >>> proxygw: variables del proxy local >>>` y `# <<< proxygw <<<` |
 
+### 2.1b Interfaz grafica (opcional)
+
+| Ruta | Permisos | Funcion |
+|---|---:|---|
+| `~/.local/bin/proxygw-gui` | 755 | Lanzador: elige el Python con PyQt6 y arranca la ventana |
+| `~/.local/bin/proxygw_gui.py` | 644 | Aplicacion PyQt6 |
+| `~/.local/share/applications/proxygw-gui.desktop` | 644 | Entrada del menu de aplicaciones |
+| `~/.local/share/icons/hicolor/scalable/apps/proxygw.svg` | 644 | Icono |
+| `~/.local/share/proxygw/venv/` | - | Solo con `instalar --con-venv`: entorno virtual con PyQt6 |
+
+La GUI no reimplementa nada: lee y escribe
+`~/.config/proxygw/config` y ejecuta `proxy-on` / `proxy-off`, los mismos
+que el CLI. Si se desinstala la GUI, el gateway sigue funcionando igual.
+
 ### 2.2 Archivos fuera del home (integracion con apt)
 
 Son los unicos que necesitan `sudo`, y existen por una razon concreta: apt
@@ -579,6 +593,10 @@ Esta carpeta es un kit completo y reproducible:
 | `apt/apt-proxy-auto` | Script de deteccion para apt |
 | `apt/95proxy-auto.conf` | Configuracion de apt |
 | `proxygw-setup.sh` | Instalador/desinstalador automatico |
+| `bin/proxygw-gui` | Lanzador de la interfaz grafica (elige el Python con PyQt6) |
+| `bin/proxygw_gui.py` | Aplicacion PyQt6 |
+| `desktop/proxygw-gui.desktop` | Entrada del menu de aplicaciones |
+| `assets/proxygw.svg` | Icono |
 | `docs/manual-proxygw.md` | Este documento |
 | `docs/opciones-proxy-digest.md` | Justificacion de diseno |
 
@@ -606,19 +624,23 @@ Que hace `instalar`:
 1. Comprueba que estan los archivos del kit y que existe `python3`.
 2. Copia `proxygw`, `proxy-on`, `proxy-off` a `~/.local/bin` (755) y la
    unidad a `~/.config/systemd/user` (644); `daemon-reload`.
-3. Con `sudo`, instala `apt-proxy-auto` (755 root:root) y el drop-in
+3. Copia la GUI (lanzador, aplicacion, `.desktop` e icono). Con `--con-venv`
+   crea ademas `~/.local/share/proxygw/venv` e instala PyQt6 ahi; sin esa
+   opcion solo avisa si falta PyQt6.
+4. Con `sudo`, instala `apt-proxy-auto` (755 root:root) y el drop-in
    (644 root:root), y borra el `95proxy-auto` antiguo si existe.
-4. Comprueba archivos y que apt ve `Proxy-Auto-Detect`.
-5. **No arranca el gateway**: el siguiente paso es `proxy-on`.
+5. Comprueba archivos, la GUI y que apt ve `Proxy-Auto-Detect`.
+6. **No arranca el gateway**: el siguiente paso es `proxy-on`.
 
 Que hace `desinstalar`:
 
 1. `proxy-off --todo` (o para el servicio a mano).
 2. Quita el bloque de `~/.bashrc` (con copia en `~/.bashrc.bak-proxygw`).
 3. Para, deshabilita y borra la unidad; `daemon-reload`.
-4. Borra los tres ejecutables.
-5. Borra `env`, `pid` y `proxygw.log`; conserva `config` salvo
-   `--borrar-credenciales`.
+4. Borra los tres ejecutables y los archivos de la GUI (lanzador,
+   aplicacion, `.desktop` e icono).
+5. Borra `env`, `pid`, `proxygw.log` y el venv de la GUI; conserva `config`
+   salvo `--borrar-credenciales`.
 6. Con `sudo`, borra los dos archivos de apt y el log de diagnostico.
 7. Comprueba que no queda nada y que el puerto 3128 esta libre.
 
@@ -626,6 +648,69 @@ El script **no se ejecuta con sudo**: pide sudo solo para los dos archivos de
 apt. Rechaza ejecutarse como root para no tocar el home equivocado.
 
 El codigo completo esta en [9.7](#97-proxygw-setupsh).
+
+### 6.8 Interfaz grafica (`proxygw-gui`)
+
+La GUI es una cara visible del mismo kit: lee y escribe
+`~/.config/proxygw/config` y ejecuta `proxy-on` y `proxy-off` como
+subprocesos. No reimplementa Digest ni el gateway, asi que CLI y GUI no
+pueden comportarse distinto. Si la GUI falta o no arranca, todo lo de las
+secciones anteriores sigue funcionando.
+
+Arranque:
+
+```bash
+proxygw-gui
+```
+
+o desde el menu de aplicaciones (Red -> proxygw).
+
+Que muestra y que permite:
+
+| Elemento | Detalle |
+|---|---|
+| Indicador de estado | `PROXY ACTIVO`, `GATEWAY PARADO` o `SIN CONFIGURAR` |
+| Servicio systemd | `activo`, `parado`, `en fallo` (via `systemctl --user is-active`) |
+| Puerto local | Si `127.0.0.1:3128` acepta conexiones |
+| Proxy del escritorio | Modo de GNOME: `manual` o `none` |
+| Proxy externo | `host:puerto` y usuario configurados |
+| Integracion con apt | Si estan los dos archivos de la seccion 6.6 |
+| Activar proxy | Ejecuta `proxy-on` y muestra su salida |
+| Desactivar proxy del sistema | Ejecuta `proxy-off` |
+| Parar gateway | Ejecuta `proxy-off --todo` (pide confirmacion) |
+| Ajustes... | Host, puerto, usuario, contrasena, puerto local y `no_proxy` |
+| Registro | Salida de los comandos y `journalctl --user -u proxygw.service` |
+
+Detalles utiles:
+
+- **Credenciales**: los ajustes escriben `~/.config/proxygw/config` con
+  permisos 600 y la carpeta 700, igual que `proxy-on`. La contrasena se
+  muestra oculta, con un boton `Ver`.
+- **No pide nada por consola**: la primera vez abre Ajustes en lugar de
+  esperar entrada por teclado, que es lo que haria `proxy-on`.
+- **Los botones se deshabilitan** mientras un comando esta en marcha, para no
+  lanzar dos `proxy-on` a la vez. El estado se refresca solo cada 4 s y al
+  terminar cada accion.
+- **No exporta variables** en tus terminales: eso sigue siendo cosa de
+  `proxy-on` y del bloque de `~/.bashrc`.
+
+Requisitos e instalacion de PyQt6 (elige una via):
+
+```bash
+sudo apt install python3-pyqt6                 # via del sistema
+./proxygw-setup.sh instalar --con-venv         # venv en ~/.local/share/proxygw/venv
+```
+
+El lanzador busca PyQt6 en este orden: `$PROXYGW_VENV`, `~/.local/share/proxygw/venv`,
+`.venv` junto al repositorio, `$PROXYGW_PYTHON`, `python3` del sistema. Si no
+lo encuentra, explica como instalarlo (con `zenity` si se abrio desde el
+menu) y sale sin tocar nada.
+
+Para depurar la ventana sin entorno grafico:
+
+```bash
+QT_QPA_PLATFORM=offscreen bin/proxygw-gui --check
+```
 
 ---
 
@@ -688,6 +773,10 @@ ya no esta.
 
 ```bash
 rm -f ~/.local/bin/proxygw ~/.local/bin/proxy-on ~/.local/bin/proxy-off
+rm -f ~/.local/bin/proxygw-gui ~/.local/bin/proxygw_gui.py
+rm -f ~/.local/share/applications/proxygw-gui.desktop
+rm -f ~/.local/share/icons/hicolor/scalable/apps/proxygw.svg
+rm -rf ~/.local/share/proxygw/venv
 ```
 
 Comprueba que ya no se encuentran:
@@ -2352,6 +2441,7 @@ reinstalar.
 | 1 dic 2026 | Integracion con apt mediante `Proxy-Auto-Detect` (`apt-proxy-auto` + `95proxy-auto.conf`). Verificado con `sudo apt update` como `_apt` (uid 42) y con el gateway apagado (decision `direct`). |
 | 1 dic 2026 | Kit instalable en `~/Escritorio/proxy-digest` y `proxygw-setup.sh` (instalar / desinstalar / estado, con `--simular`, `--sin-apt`, `--si`, `--borrar-credenciales`). Ciclo real desinstalar/reinstalar probado. |
 | 1 dic 2026 | Este manual, reescrito en Markdown, con inventario, fuentes completas, desinstalacion manual y automatica, y diagnostico de apt. |
+| 3 dic 2026 | Interfaz grafica `proxygw-gui` (PyQt6) sobre el mismo kit: estado, activar/desactivar, ajustes y registro. Se instala con `instalar` (y `--con-venv` para el entorno virtual); el CLI queda igual. |
 | 1 dic 2026 | `proxy-off` separa apagar el proxy del sistema (deja el gateway para apt) de pararlo todo (`--todo`). Corregida la parada: `wait_closed()` de Python 3.12 esperaba los tuneles abiertos y systemd mataba el proceso a los 90 s; ahora cancela las conexiones y para en menos de 1 s. |
 
 ---

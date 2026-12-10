@@ -2,7 +2,7 @@
 # proxygw-setup.sh: instala o desinstala proxygw y su integracion con apt.
 #
 # Uso:
-#   ./proxygw-setup.sh instalar     [--sin-apt] [--simular]
+#   ./proxygw-setup.sh instalar     [--sin-apt] [--simular] [--con-venv]
 #   ./proxygw-setup.sh desinstalar  [--sin-apt] [--simular] [--si]
 #                                   [--borrar-credenciales]
 #   ./proxygw-setup.sh estado
@@ -15,6 +15,10 @@
 # "desinstalar" hace lo mismo que la seccion 7 del manual. Pide confirmacion
 # antes de borrar; "--si" no pregunta y, en ese caso, la contrasena se
 # conserva salvo que se indique "--borrar-credenciales".
+#
+# "--con-venv" crea ~/.local/share/proxygw/venv e instala PyQt6 ahi (solo
+# para la interfaz grafica; el gateway y los scripts no necesitan nada de
+# esto). Sin esa opcion, si falta PyQt6 se avisa y se explica como ponerlo.
 #
 # "--simular" solo muestra lo que haria, sin tocar nada.
 #
@@ -31,12 +35,15 @@ SIMULAR=0
 SIN_APT=0
 SI=0
 BORRAR_CRED=0
+CON_VENV=0
+HAY_GUI=0
 for arg in "$@"; do
     case "$arg" in
         --simular)             SIMULAR=1 ;;
         --sin-apt)             SIN_APT=1 ;;
         --si)                  SI=1 ;;
         --borrar-credenciales) BORRAR_CRED=1 ;;
+        --con-venv)            CON_VENV=1 ;;
         *) echo "Opcion desconocida: $arg" >&2; exit 2 ;;
     esac
 done
@@ -46,6 +53,11 @@ APT_CONF=/etc/apt/apt.conf.d/95proxy-auto.conf
 APT_VIEJO=/etc/apt/apt.conf.d/95proxy-auto
 LOG=/tmp/apt-proxy-auto.log
 CFG_DIR="$HOME/.config/proxygw"
+GUI_APP="$HOME/.local/bin/proxygw-gui"
+GUI_PY="$HOME/.local/bin/proxygw_gui.py"
+DESKTOP_FILE="$HOME/.local/share/applications/proxygw-gui.desktop"
+ICON_FILE="$HOME/.local/share/icons/hicolor/scalable/apps/proxygw.svg"
+GUI_VENV="$HOME/.local/share/proxygw/venv"
 
 paso() { printf '\n== %s ==\n' "$*"; }
 dato() { printf '  %s\n' "$*"; }
@@ -93,7 +105,72 @@ comprobar_kit() {
             [ -f "$DIR/$f" ] || { aviso "falta $DIR/$f"; faltan=1; }
         done
     fi
+    # La GUI es opcional: si faltan sus archivos se avisa y se sigue sin ella.
+    HAY_GUI=1
+    for f in bin/proxygw-gui bin/proxygw_gui.py desktop/proxygw-gui.desktop \
+             assets/proxygw.svg; do
+        if [ ! -f "$DIR/$f" ]; then
+            aviso "falta $DIR/$f: se instalara el kit sin interfaz grafica"
+            HAY_GUI=0
+        fi
+    done
     return "$faltan"
+}
+
+pyqt_disponible() {
+    if [ -x "$GUI_VENV/bin/python" ] &&
+        "$GUI_VENV/bin/python" -c 'import PyQt6' >/dev/null 2>&1; then
+        echo "entorno virtual ($GUI_VENV)"
+        return 0
+    fi
+    if python3 -c 'import PyQt6' >/dev/null 2>&1; then
+        echo "python3 del sistema"
+        return 0
+    fi
+    return 1
+}
+
+instalar_gui() {
+    paso "2/4 Interfaz grafica"
+    if [ "$HAY_GUI" -eq 0 ]; then
+        dato "omitida: faltan archivos de la GUI en el kit"
+        return 0
+    fi
+
+    run install -d "$HOME/.local/bin" \
+        "$HOME/.local/share/applications" \
+        "$HOME/.local/share/icons/hicolor/scalable/apps"
+    run install -m 755 "$DIR/bin/proxygw-gui" "$GUI_APP"
+    run install -m 644 "$DIR/bin/proxygw_gui.py" "$GUI_PY"
+    run install -m 644 "$DIR/desktop/proxygw-gui.desktop" "$DESKTOP_FILE"
+    run install -m 644 "$DIR/assets/proxygw.svg" "$ICON_FILE"
+    dato "lanzador: proxygw-gui (y entrada en el menu de aplicaciones)"
+
+    if [ "$CON_VENV" -eq 1 ]; then
+        paso "2/4b Entorno virtual con PyQt6"
+        if [ "$SIMULAR" -eq 1 ]; then
+            printf '  [simulado] python3 -m venv %s\n' "$GUI_VENV"
+            printf '  [simulado] %s/bin/python -m pip install PyQt6\n' "$GUI_VENV"
+        elif ! python3 -m venv "$GUI_VENV"; then
+            aviso "no se pudo crear el entorno virtual; la GUI no arrancara"
+            aviso "prueba: sudo apt install python3-venv python3-pyqt6"
+        else
+            dato "entorno virtual en $GUI_VENV"
+            if "$GUI_VENV/bin/python" -m pip install --quiet PyQt6; then
+                dato "PyQt6 instalado"
+            else
+                aviso "pip no pudo instalar PyQt6 (sin red?) - la GUI no arrancara"
+            fi
+        fi
+    elif [ "$SIMULAR" -eq 0 ]; then
+        if pyqt_disponible >/dev/null; then
+            dato "PyQt6: $(pyqt_disponible)"
+        else
+            aviso "falta PyQt6 y no hay entorno virtual"
+            dato "para la GUI:  sudo apt install python3-pyqt6"
+            dato "o bien:       ./proxygw-setup.sh instalar --con-venv"
+        fi
+    fi
 }
 
 estado() {
@@ -142,6 +219,19 @@ estado() {
         dato "credenciales: no configuradas todavia"
     fi
 
+    paso "Interfaz grafica"
+    if [ -e "$GUI_APP" ]; then dato "si  $GUI_APP"; else dato "no  $GUI_APP"; fi
+    if [ -e "$DESKTOP_FILE" ]; then
+        dato "si  $DESKTOP_FILE"
+    else
+        dato "no  $DESKTOP_FILE"
+    fi
+    if pyqt_disponible >/dev/null; then
+        dato "PyQt6: $(pyqt_disponible)"
+    else
+        dato "PyQt6: no instalado (la GUI no arrancara; usa proxy-on)"
+    fi
+
     if [ -r "$LOG" ]; then
         paso "Ultimas decisiones de apt"
         tail -3 "$LOG" 2>/dev/null | sed 's/^/  /'
@@ -163,7 +253,7 @@ instalar() {
     fi
     dato "python3: $(command -v python3)"
 
-    paso "1/3 Scripts del usuario"
+    paso "1/4 Scripts del usuario"
     run install -d "$HOME/.local/bin" "$HOME/.config/systemd/user"
     run install -m 755 "$DIR/bin/proxygw"  "$HOME/.local/bin/proxygw"
     run install -m 755 "$DIR/bin/proxy-on" "$HOME/.local/bin/proxy-on"
@@ -172,7 +262,9 @@ instalar() {
         "$HOME/.config/systemd/user/proxygw.service"
     run systemctl --user daemon-reload
 
-    paso "2/3 Integracion con apt (pide sudo)"
+    instalar_gui
+
+    paso "3/4 Integracion con apt (pide sudo)"
     if [ "$SIN_APT" -eq 1 ]; then
         dato "omitida por --sin-apt"
     else
@@ -183,7 +275,7 @@ instalar() {
         fi
     fi
 
-    paso "3/3 Comprobacion"
+    paso "4/4 Comprobacion"
     if [ "$SIMULAR" -eq 1 ]; then
         dato "simulacion terminada; no se comprueba nada"
         return 0
@@ -198,6 +290,16 @@ instalar() {
             aviso "no quedo $f"; problemas=1
         fi
     done
+    if [ "$HAY_GUI" -eq 1 ]; then
+        for f in "$GUI_APP" "$GUI_PY" "$DESKTOP_FILE" "$ICON_FILE"; do
+            if [ -e "$f" ]; then dato "ok  $f"; else aviso "no quedo $f"; problemas=1; fi
+        done
+        if pyqt_disponible >/dev/null; then
+            dato "ok  PyQt6: $(pyqt_disponible)"
+        else
+            aviso "la GUI no arrancara: falta PyQt6"
+        fi
+    fi
     if [ "$SIN_APT" -eq 0 ]; then
         if [ -e "$APT_SCRIPT" ] && [ -e "$APT_CONF" ]; then
             dato "ok  $APT_SCRIPT"
@@ -217,6 +319,10 @@ instalar() {
     fi
     paso "Siguiente paso"
     dato "proxy-on    (arranca el gateway; la primera vez pide credenciales)"
+    if [ "$HAY_GUI" -eq 1 ]; then
+        dato "proxygw-gui (interfaz grafica; tambien esta en el menu de"
+        dato "             aplicaciones, seccion Red)"
+    fi
     if systemctl --user is-active --quiet proxygw.service 2>/dev/null; then
         dato "proxy-on (reinicia el gateway) para usar la version recien"
         dato "instalada"
@@ -264,13 +370,19 @@ desinstalar() {
     run rm -f "$HOME/.config/systemd/user/proxygw.service"
     run systemctl --user daemon-reload
 
-    paso "4/7 Ejecutables"
+    paso "4/7 Ejecutables y GUI"
     run rm -f "$HOME/.local/bin/proxygw" \
              "$HOME/.local/bin/proxy-on" \
-             "$HOME/.local/bin/proxy-off"
+             "$HOME/.local/bin/proxy-off" \
+             "$GUI_APP" "$GUI_PY" \
+             "$DESKTOP_FILE" "$ICON_FILE"
 
     paso "5/7 Datos"
     run rm -f "$CFG_DIR/env" "$CFG_DIR/pid" "$CFG_DIR/proxygw.log"
+    if [ -d "$GUI_VENV" ]; then
+        run rm -rf "$GUI_VENV"
+        dato "entorno virtual de la GUI borrado ($GUI_VENV)"
+    fi
     if [ -e "$CFG_DIR/config" ]; then
         if [ "$BORRAR_CRED" -eq 1 ]; then
             run shred -u "$CFG_DIR/config"
@@ -304,7 +416,8 @@ desinstalar() {
     local problemas=0 f
     for f in "$HOME/.local/bin/proxygw" "$HOME/.local/bin/proxy-on" \
              "$HOME/.local/bin/proxy-off" \
-             "$HOME/.config/systemd/user/proxygw.service"; do
+             "$HOME/.config/systemd/user/proxygw.service" \
+             "$GUI_APP" "$GUI_PY" "$DESKTOP_FILE" "$ICON_FILE"; do
         if [ -e "$f" ]; then aviso "sigue existiendo $f"; problemas=1; fi
     done
     if [ -e "$APT_SCRIPT" ] || [ -e "$APT_CONF" ]; then
@@ -335,6 +448,7 @@ case "$ACCION" in
     *)
         echo "Uso: $0 instalar|desinstalar|estado [opciones]" >&2
         echo "Opciones: --sin-apt  --simular  --si  --borrar-credenciales" >&2
+        echo "          --con-venv (crea el venv con PyQt6 para la GUI)" >&2
         exit 2
         ;;
 esac

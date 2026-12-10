@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# proxygw-gui: lanza la interfaz grafica de proxygw.
+#
+# Busca un Python con PyQt6, por este orden:
+#   1. $PROXYGW_VENV/bin/python      (si defines PROXYGW_VENV)
+#   2. ~/.local/share/proxygw/venv   (el que crea  ./proxygw-setup.sh instalar --con-venv)
+#   3. .venv junto al repositorio    (para probar la GUI sin instalar nada)
+#   4. $PROXYGW_PYTHON               (si defines PROXYGW_PYTHON)
+#   5. python3 del sistema           (sirve si instalaste python3-pyqt6)
+#
+# Si no hay PyQt6 en ninguno, lo explica y no arranca.
+
+set -uo pipefail
+
+AQUI=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+APP="$AQUI/proxygw_gui.py"
+VENV="${PROXYGW_VENV:-$HOME/.local/share/proxygw/venv}"
+REPO_VENV="$AQUI/../.venv"
+
+if [ ! -f "$APP" ]; then
+    echo "proxygw-gui: falta $APP" >&2
+    exit 1
+fi
+
+elegir_python() {
+    local candidato
+    for candidato in "${PROXYGW_VENV:+$VENV/bin/python}" \
+                     "$VENV/bin/python" \
+                     "$REPO_VENV/bin/python" \
+                     "${PROXYGW_PYTHON:-}" \
+                     "$(command -v python3 || true)"; do
+        [ -n "$candidato" ] && [ -x "$candidato" ] || continue
+        if "$candidato" -c 'import PyQt6' >/dev/null 2>&1; then
+            echo "$candidato"
+            return 0
+        fi
+    done
+    return 1
+}
+
+mensaje() {
+    if [ -t 2 ]; then
+        printf 'proxygw-gui: %s\n' "$*" >&2
+    elif command -v zenity >/dev/null 2>&1; then
+        zenity --error --title="proxygw" --text="$*" 2>/dev/null
+    elif command -v kdialog >/dev/null 2>&1; then
+        kdialog --title "proxygw" --error "$*" 2>/dev/null
+    else
+        printf 'proxygw-gui: %s\n' "$*" >&2
+    fi
+}
+
+if ! PY=$(elegir_python); then
+    mensaje "Falta PyQt6 para la interfaz grafica.
+
+En Ubuntu/Debian:
+    sudo apt install python3-pyqt6
+
+O usa un entorno virtual (no toca el Python del sistema):
+    ./proxygw-setup.sh instalar --con-venv
+
+Para probar desde el repositorio:
+    python3 -m venv .venv && .venv/bin/pip install PyQt6
+
+El resto del kit funciona sin esto: usa proxy-on y proxy-off."
+    exit 1
+fi
+
+exec "$PY" "$APP" "$@"

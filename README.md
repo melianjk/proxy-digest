@@ -2,8 +2,8 @@
 
 Gateway local con autenticacion **Digest** para un proxy de red que exige
 Digest, mas activacion/desactivacion del proxy del sistema y uso automatico
-en **apt**. Sin dependencias: Python 3 (biblioteca estandar), bash y systemd
-de usuario.
+en **apt**. El gateway no tiene dependencias (Python 3, solo biblioteca
+estandar); la interfaz grafica opcional usa **PyQt6**.
 
 ## El problema
 
@@ -39,6 +39,13 @@ proxy-on                        # arranca y prueba (HTTP 200 = correcto)
 `proxy-on` pide host, puerto, usuario y contrasena la primera vez, sin
 dependencias ni ficheros de ejemplo que editar.
 
+Interfaz grafica (opcional):
+
+```bash
+./proxygw-setup.sh instalar --con-venv   # crea un venv con PyQt6, sin tocar el sistema
+proxygw-gui                              # o desde el menu: Red -> proxygw
+```
+
 ## Uso diario
 
 | Comando | Que hace |
@@ -53,6 +60,34 @@ dependencias ni ficheros de ejemplo que editar.
 Si ejecutas `source proxy-on` o `source proxy-off`, ademas aplica los cambios
 en la terminal actual.
 
+## Interfaz grafica
+
+`proxygw-gui` es una ventana PyQt6 sobre el mismo kit: muestra el estado y
+lanza `proxy-on` / `proxy-off` como subprocesos. No reimplementa el gateway
+ni la autenticacion, asi que CLI y GUI no pueden divergir, y el CLI sigue
+funcionando si la GUI no esta instalada.
+
+| Elemento | Para que |
+|---|---|
+| Indicador de estado | `PROXY ACTIVO`, `GATEWAY PARADO` o `SIN CONFIGURAR` |
+| Estado | servicio systemd, puerto local, modo de GNOME, proxy externo e integracion con apt |
+| Activar proxy | Ejecuta `proxy-on` y muestra su salida en el registro |
+| Desactivar proxy del sistema | Ejecuta `proxy-off` (el gateway sigue para apt) |
+| Parar gateway | Ejecuta `proxy-off --todo`, con confirmacion |
+| Ajustes... | Host, puerto, usuario, contrasena, puerto local y `no_proxy` |
+| Registro | Salida de los comandos y `journalctl --user -u proxygw.service` |
+
+PyQt6 se puede instalar de dos formas:
+
+```bash
+sudo apt install python3-pyqt6               # via del sistema
+./proxygw-setup.sh instalar --con-venv       # venv en ~/.local/share/proxygw/venv
+```
+
+El lanzador busca PyQt6 en `$PROXYGW_VENV`, `~/.local/share/proxygw/venv`,
+`.venv` junto al repositorio, `$PROXYGW_PYTHON` y el `python3` del sistema,
+en ese orden. Si no lo encuentra, lo explica y sale sin tocar nada.
+
 ## Estructura del repositorio
 
 | Ruta | Que es |
@@ -63,6 +98,10 @@ en la terminal actual.
 | `systemd/proxygw.service` | Unidad systemd de usuario |
 | `apt/apt-proxy-auto` | Script que decide si apt usa el gateway |
 | `apt/95proxy-auto.conf` | Configuracion de apt (`Proxy-Auto-Detect`) |
+| `bin/proxygw-gui` | Lanzador de la interfaz grafica (elige el Python con PyQt6) |
+| `bin/proxygw_gui.py` | Aplicacion PyQt6 |
+| `desktop/proxygw-gui.desktop` | Entrada del menu de aplicaciones |
+| `assets/proxygw.svg` | Icono |
 | `proxygw-setup.sh` | Instalador / desinstalador automatico |
 | `docs/manual-proxygw.md` | Manual completo: inventario, arquitectura, codigo y diagnostico |
 | `docs/opciones-proxy-digest.md` | Por que esta solucion y no Squid ni otras librerias |
@@ -71,6 +110,8 @@ en la terminal actual.
 
 - Linux con `bash` y `python3` (3.8 o superior).
 - Opcional: systemd de usuario y GNOME (para el proxy del escritorio).
+- Opcional: PyQt6 6.x solo para la interfaz grafica (`python3-pyqt6` en
+  Ubuntu/Debian, o el venv que crea `instalar --con-venv`).
 - Para la integracion con apt: Debian/Ubuntu con `apt` y `sudo`.
 
 ## Que toca el instalador
@@ -95,6 +136,8 @@ atravesar `/home/usuario` ni `~/.local`. El resto vive en `~/.local/bin`,
   solo se borra con `desinstalar --borrar-credenciales`.
 - Con `--simular` puedes ver lo que harian el instalador o el desinstalador
   sin tocar nada. Con `--sin-apt` no toca nada fuera del home.
+- La GUI necesita PyQt6; el gateway, `proxy-on`, `proxy-off` y apt no. Si
+  desinstalas la GUI, todo lo demas sigue igual.
 - Los textos y comentarios van **sin tildes a proposito**, para que se puedan
   copiar a una terminal o a un archivo de configuracion sin problemas de
   codificacion.

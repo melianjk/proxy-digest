@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=proxygw
+GenericName=Proxy local con Digest
+Comment=Activa o desactiva el gateway local que resuelve la autenticacion Digest
+Exec=proxygw-gui
+Icon=proxygw
+Terminal=false
+Categories=Network;Settings;
+Keywords=proxy;digest;gateway;apt;
+StartupWMClass=proxygw
+StartupNotify=true
